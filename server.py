@@ -64,8 +64,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+try:
+    _VERSION = version("academic-research-mcp")
+except PackageNotFoundError:
+    _VERSION = ""  # Running from a source checkout that was never installed.
+
 mcp = ResearchMCP(
     "academic-research",
+    version=_VERSION,
     instructions=(
         "Search scholarly databases and manage systematic reviews. Start with smart_search, "
         "then pass a DOI from the results to find_paper; never guess a DOI. Use search_papers "
@@ -75,12 +81,6 @@ mcp = ResearchMCP(
         "export_review. A search is recorded only when review_id is passed."
     ),
 )
-try:
-    # FastMCP 1.x has no version argument and would report the SDK's own version.
-    mcp._mcp_server.version = version("academic-research-mcp")
-except PackageNotFoundError:
-    pass  # Running from a source checkout that was never installed.
-
 ReviewStatus = Literal["new", "screened_in", "screened_out", "included"]
 
 

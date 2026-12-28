@@ -4,7 +4,7 @@ import asyncio
 from unittest.mock import patch
 
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 import server
 from tool_contract import failure_message
@@ -24,10 +24,10 @@ def test_every_tool_has_a_title_hints_and_described_parameters():
     for tool in tools:
         assert tool.annotations.title
         assert "Args:" not in tool.description
-        for name, schema in tool.inputSchema["properties"].items():
+        for name, schema in tool.input_schema["properties"].items():
             assert schema.get("description"), f"{tool.name}.{name}"
-    assert {t.name for t in tools if t.annotations.readOnlyHint} == READ_ONLY
-    assert {t.name for t in tools if t.annotations.destructiveHint} == {
+    assert {t.name for t in tools if t.annotations.read_only_hint} == READ_ONLY
+    assert {t.name for t in tools if t.annotations.destructive_hint} == {
         "cache_manage", "delete_review",
     }
 

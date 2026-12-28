@@ -2,7 +2,7 @@
 MCP-facing behavior shared by every tool: failure flags and parameter docs.
 
 Tool functions report failures as {"error": ...} so they stay easy to call and
-test directly. MCP clients need isError instead, or a failure reads as a result.
+test directly. MCP clients need is_error instead, or a failure reads as a result.
 """
 
 import functools
@@ -11,8 +11,8 @@ import json
 import re
 from typing import Any, Dict, Optional, Tuple
 
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 _ARGS_RE = re.compile(
@@ -32,10 +32,10 @@ def annotate(
     """Build a tool's MCP hints. The default is a read-only remote lookup."""
     return ToolAnnotations(
         title=title,
-        readOnlyHint=not (writes or destructive),
-        destructiveHint=destructive,
-        idempotentHint=idempotent,
-        openWorldHint=not local,
+        read_only_hint=not (writes or destructive),
+        destructive_hint=destructive,
+        idempotent_hint=idempotent,
+        open_world_hint=not local,
     )
 
 
@@ -86,8 +86,8 @@ def _raise_failures(fn):
     return wrapper
 
 
-class ResearchMCP(FastMCP):
-    """FastMCP that applies this module's rules to every registered tool."""
+class ResearchMCP(MCPServer):
+    """MCPServer that applies this module's rules to every registered tool."""
 
     def add_tool(self, fn, name=None, **kwargs) -> None:
         super().add_tool(_raise_failures(fn), name=name, **kwargs)

@@ -78,7 +78,7 @@ def test_delete_review_declares_destructive_hint():
     tools = asyncio.run(server.mcp.list_tools())
     tool = next(t for t in tools if t.name == "delete_review")
     assert tool.annotations is not None
-    assert tool.annotations.destructiveHint is True
+    assert tool.annotations.destructive_hint is True
 
 
 def test_snowball_search_reports_actual_insert_count_after_race():

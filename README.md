@@ -176,7 +176,7 @@ The same database stores systematic review state (reviews, papers, searches) in 
 
 ## Dependencies
 
-- Python 3.10+
+- Python 3.11+
 - [mcp](https://github.com/modelcontextprotocol/python-sdk) -- Model Context Protocol SDK
 - [requests](https://docs.python-requests.org/) -- HTTP client
 - [httpx[socks]](https://www.python-httpx.org/) -- async HTTP client with SOCKS proxy support

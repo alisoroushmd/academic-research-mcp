@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **MCP SDK 2; Python 3.11 or later is now required.** The server runs on `mcp>=2.4,<3`, which adds the 2026-07-28 protocol, still serves older clients, and drops Python 3.10. Structured results are returned directly instead of nested under `result`. (`server.py`, `tool_contract.py`, `pyproject.toml`, `dxt/`, CI)
+
 - **Tool definitions and failures follow MCP conventions.** A failed call is now flagged with `isError` instead of returning `{"error": ...}` as a normal result. Every tool has a title and read-only, destructive and idempotent hints; every parameter is described in the input schema; fixed choices such as `source` are listed as enums. The server sends usage instructions and its own version. (`tool_contract.py`, `server.py`, `tests/test_tool_contract.py`)
 
 ### Added

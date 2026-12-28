@@ -9,20 +9,19 @@ description = "MCP server for academic literature search across 9 APIs (OpenAlex
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Ali Soroush", email = "ali.soroush.2012@gmail.com" }]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = ["mcp", "academic", "research", "pubmed", "arxiv", "literature", "claude"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering",
 ]
 dependencies = [
     "requests>=2.31,<3",
-    "mcp>=1.8,<2",
+    "mcp>=2.4,<3",
     "scholarly>=1.7,<2",
     "httpx[socks]>=0.24,<1",
     "pip-system-certs>=4.0",
