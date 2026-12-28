@@ -99,7 +99,7 @@ academic-research-mcp
 - `open_access` -- Find legal PDFs for one or multiple DOIs (Unpaywall, PMC, preprints, repositories).
 
 ### Citation Validation
-- `validate_citations` -- Verify DOIs and PMIDs actually exist before presenting to users (max 25).
+- `validate_citations` -- Verify DOI and PMID metadata (max 25). Results distinguish a confirmed identifier, no match in the checked indexes, and incomplete verification.
 
 ### Cache
 - `cache_manage` -- View cache stats or clear by category.
@@ -108,7 +108,7 @@ academic-research-mcp
 - `create_review` -- Start a new systematic review with a name and research question.
 - `reviews` -- List all reviews or get full details (search log, paper counts by status) for one.
 - `delete_review` -- Permanently delete a review and all its data.
-- `set_active_review` -- Activate auto-logging: all subsequent searches auto-deduplicate and log to this review.
+- `set_active_review` -- Maintain the legacy review selection. Searches record results only when the request supplies a review ID.
 - `add_papers_to_review` -- Manually add papers by DOI/PMID (for expert recommendations, reference lists).
 - `get_review_papers` -- Paginated retrieval with optional status/search filters.
 - `update_paper_status` -- Batch update screening status (new, screened_in, screened_out, included).
@@ -120,17 +120,16 @@ academic-research-mcp
 
 ```
 1. create_review("GIM risk SR", "gastric intestinal metaplasia risk stratification")
-2. set_active_review(review_id)       # enables auto-logging
-3. smart_search / search_papers       # results auto-deduplicate and log
-4. snowball_search(review_id, seeds)  # citation harvesting from key papers
-5. add_papers_to_review(review_id, ["10.xxxx/..."])  # manual additions
-6. get_review_papers(review_id)       # browse candidates
-7. update_paper_status(review_id, paper_ids, "screened_in")
-8. prisma_counts(review_id)           # PRISMA flow diagram numbers
-9. export_review(review_id)           # DOI list for Zotero import
+2. search_papers(query, source="pubmed", review_id=review_id)  # record query and candidates
+3. snowball_search(review_id, seeds)  # citation harvesting from key papers
+4. add_papers_to_review(review_id, ["10.xxxx/..."])  # manual additions
+5. get_review_papers(review_id)       # browse candidates
+6. update_paper_status(review_id, paper_ids, "screened_in")
+7. prisma_counts(review_id)           # PRISMA flow diagram numbers
+8. export_review(review_id)           # DOI list for Zotero import
 ```
 
-All searches are logged with source, query, filters, raw count, and new-after-dedup count. Deduplication uses DOI (case-insensitive), PMID, exact normalized titles, and >=85% fuzzy title matching only when both the incoming and stored records lack DOI/PMID identifiers.
+Omit `review_id` for discovery without modifying any review. An explicitly targeted source search records the source, query, filters, results on that page, and new-after-dedup count. Use source-specific searches with recorded queries and pagination for reproducible systematic searches. Broad `smart_search` can record candidates as a supplementary discovery step. Deduplication uses DOI (case-insensitive), PMID, exact normalized titles, and >=85% fuzzy title matching only when both the incoming and stored records lack DOI/PMID identifiers.
 
 ## Abstracts
 

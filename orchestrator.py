@@ -242,86 +242,39 @@ def find_paper(identifier: str) -> Dict[str, Any]:
 
     result = None
     source = None
-
-    try:
-        if id_type == "doi":
-            # OpenAlex is fastest for DOI lookups
-            result = oalex.get_work(f"doi:{clean_id}")
-            source = "openalex"
-
-        elif id_type == "pmid":
-            # OpenAlex supports PMID lookups
-            result = oalex.get_work(f"pmid:{clean_id}")
-            source = "openalex"
-
-        elif id_type == "arxiv":
-            # arXiv API is the authority for arXiv papers
-            result = arxiv_client.get_arxiv_paper(clean_id)
-            source = "arxiv"
-
-        elif id_type == "medrxiv_doi":
-            # medRxiv API for preprint DOIs
-            result = medrxiv_client.get_medrxiv_preprint(clean_id)
-            source = "medrxiv"
-
-        elif id_type == "s2":
-            # Semantic Scholar ID
-            result = s2.get_paper_details(clean_id)
-            source = "s2"
-
-        elif id_type == "title":
-            # Title search — fetch multiple candidates and pick best match.
-            # Natural language title strings (e.g. "Ebigbo real-time Barrett
-            # deep learning") rarely match top-1; we need candidates + scoring.
-            result, source = _resolve_title(clean_id)
-
-        # Fallback chain if primary didn't work
-        if not result or (isinstance(result, dict) and "error" in result):
-            if id_type == "doi":
-                try:
-                    result = cr.get_work_by_doi(clean_id)
-                    source = "crossref"
-                except Exception as e:
-                    logger.debug(
-                        f"find_paper CrossRef fallback failed for {clean_id}: {e}"
-                    )
-
-            if not result or (isinstance(result, dict) and "error" in result):
-                if id_type in ("doi", "pmid"):
-                    prefix = "DOI:" if id_type == "doi" else "PMID:"
-                    try:
-                        result = s2.get_paper_details(f"{prefix}{clean_id}")
-                        source = "s2"
-                    except Exception as e:
-                        logger.debug(
-                            f"find_paper S2 fallback failed for {prefix}{clean_id}: {e}"
-                        )
-
-    except Exception as e:
-        logger.warning(f"find_paper primary lookup failed: {e}")
-
-    if not result or (isinstance(result, dict) and "error" in result):
-        # Tailor the error to the identifier type — DOI/PMID failures get a
-        # strong redirect because they almost always indicate a fabricated ID.
-        if id_type in ("doi", "pmid"):
+    if id_type in ("doi", "pmid"):
+        result, source, lookup_status = _resolve_indexed_identifier(id_type, clean_id)
+        if result is None:
             return {
-                "error": f"This {id_type.upper()} does not exist: {identifier}",
+                "error": f"Could not verify {id_type.upper()} in the checked indexes.",
                 "id_type_detected": id_type,
-                "verified_against": ["openalex", "crossref", "semantic_scholar"],
+                "lookup_status": lookup_status,
+            }
+    else:
+        try:
+            if id_type == "arxiv":
+                result = arxiv_client.get_arxiv_paper(clean_id)
+                source = "arxiv"
+            elif id_type == "medrxiv_doi":
+                result = medrxiv_client.get_medrxiv_preprint(clean_id)
+                source = "medrxiv"
+            elif id_type == "s2":
+                result = s2.get_paper_details(clean_id)
+                source = "s2"
+            elif id_type == "title":
+                result, source = _resolve_title(clean_id)
+        except Exception as exc:
+            logger.warning("Paper lookup failed via %s (%s)", source or id_type, type(exc).__name__)
+
+        if not result or (isinstance(result, dict) and "error" in result):
+            return {
+                "error": f"Could not resolve identifier: {identifier}",
+                "id_type_detected": id_type,
+                "lookup_status": "unresolved",
                 "action_required": (
-                    "STOP. Do NOT guess another identifier. "
-                    "Use smart_search or search_papers with the author name "
-                    "and topic keywords to find the correct paper and its real DOI."
+                    "Search by author name and topic keywords to identify the paper."
                 ),
             }
-        return {
-            "error": f"Could not resolve identifier: {identifier}",
-            "id_type_detected": id_type,
-            "action_required": (
-                "Use smart_search or search_papers with author name + topic "
-                "keywords to find the paper. Do not guess identifiers."
-            ),
-        }
 
     if isinstance(result, dict):
         result["resolved_via"] = source
@@ -331,6 +284,31 @@ def find_paper(identifier: str) -> Dict[str, Any]:
     cache.put(cache_key, result, category="paper", ttl=cache.PAPER_TTL)
 
     return result
+
+
+def _resolve_indexed_identifier(id_type, identifier):
+    """Return metadata or a bounded no-match result for DOI/PMID lookups."""
+    providers = [("openalex", oalex.get_work, f"{id_type}:{identifier}")]
+    if id_type == "doi":
+        providers.append(("crossref", cr.get_work_by_doi, identifier))
+    providers.append(("s2", s2.get_paper_details, f"{id_type.upper()}:{identifier}"))
+
+    all_not_found = True
+    for source, lookup, argument in providers:
+        try:
+            result = lookup(argument)
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) != 404:
+                all_not_found = False
+                logger.warning("Paper lookup failed via %s (%s)", source, type(exc).__name__)
+        else:
+            if isinstance(result, dict) and result and "error" not in result:
+                returned_id = _extract_doi(result) if id_type == "doi" else result.get("pmid")
+                if str(returned_id).casefold() == identifier.casefold():
+                    return result, source, "resolved"
+            all_not_found = False
+    return None, None, "not_found" if all_not_found else "unresolved"
 
 
 # --- Internal helpers ---

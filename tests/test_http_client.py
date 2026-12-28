@@ -37,3 +37,18 @@ def test_transport_failure_redacts_prepared_query_string(method):
         "(query string redacted)"
     )
     assert exc_info.value.request is None
+
+
+def test_sync_session_returns_final_retryable_response():
+    """Exhausted 429/5xx retries surface the status, not a bare RetryError."""
+    with patch("http_client._session", None):
+        retry = http_client.get_session().get_adapter("https://x.test").max_retries
+    assert retry.raise_on_status is False
+    assert 429 in retry.status_forcelist
+
+
+def test_exhausted_rate_limit_reports_status_code():
+    resp = MagicMock(status_code=429, url="https://api.example.test/search?key=s")
+    with pytest.raises(requests.HTTPError, match=r"^HTTP 429 error for "
+                       r"https://api\.example\.test/search \(query"):
+        http_client.raise_for_status_sanitized(resp)

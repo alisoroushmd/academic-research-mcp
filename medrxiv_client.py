@@ -17,6 +17,8 @@ import http_client
 
 MEDRXIV_API = "https://api.medrxiv.org"
 BIORXIV_API = "https://api.biorxiv.org"
+EUROPEPMC_SEARCH = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+_EPMC_PUBLISHER = {"medrxiv": "medRxiv", "biorxiv": "bioRxiv"}
 
 
 @cache.cached(category="search", ttl=cache.SEARCH_TTL)
@@ -28,9 +30,10 @@ def search_medrxiv(
     """
     Search medRxiv or bioRxiv for preprints by keyword.
 
-    Uses the detail endpoint with date range to get recent preprints,
-    then filters by query terms. For more targeted searches, use
-    search_medrxiv_by_date with a query filter.
+    The medRxiv/bioRxiv content API has no keyword endpoint (its /pubs/
+    route takes a date interval or DOI, and answers 403 to anything else),
+    so keyword search goes through Europe PMC, which indexes both servers'
+    preprints and can restrict results to one server by publisher.
 
     Parameters:
         query (str): Search terms.
@@ -40,21 +43,18 @@ def search_medrxiv(
     Returns:
         List of preprint dicts.
     """
-    # The content API doesn't have a direct keyword search endpoint.
-    # Use the pubs endpoint which searches across titles and abstracts.
-    base = MEDRXIV_API if server == "medrxiv" else BIORXIV_API
-
-    # Search published articles that match the query
-    url = f"{base}/pubs/{quote(server, safe='')}/{quote(query, safe='')}/na/json"
-    resp = http_client.get(url)
+    publisher = _EPMC_PUBLISHER.get(server, "medRxiv")
+    params = {
+        "query": f'({query}) AND SRC:PPR AND PUBLISHER:"{publisher}"',
+        "format": "json",
+        "resultType": "core",
+        "pageSize": min(num_results, 100),
+    }
+    resp = http_client.get(EUROPEPMC_SEARCH, params=params)
     http_client.raise_for_status_sanitized(resp)
-    data = resp.json()
+    records = resp.json().get("resultList", {}).get("result", [])
 
-    results = []
-    for item in data.get("collection", [])[:num_results]:
-        results.append(_format_preprint(item, server))
-
-    return results
+    return [_format_epmc_preprint(rec, server) for rec in records[:num_results]]
 
 
 def search_medrxiv_by_date(
@@ -234,6 +234,25 @@ def _format_preprint(item: Dict, server: str) -> Dict[str, Any]:
         "server": server,
         "url": f"https://www.{server}.org/content/{doi}",
         "pdf_url": f"https://www.{server}.org/content/{doi}.full.pdf" if doi else "",
+    }
+
+
+def _format_epmc_preprint(rec: Dict, server: str) -> Dict[str, Any]:
+    """Format a Europe PMC preprint record in the _format_preprint shape."""
+    date = rec.get("firstPublicationDate", "")
+    return {
+        **_format_preprint(
+            {
+                "doi": rec.get("doi", ""),
+                "title": re.sub(r"<[^>]+>", "", rec.get("title", "")).strip(),
+                "authors": rec.get("authorString", ""),
+                "abstract": re.sub(r"<[^>]+>", "", rec.get("abstractText", "")).strip(),
+                "date": date,
+                "type": "preprint",
+            },
+            server,
+        ),
+        "year": int(date[:4]) if date[:4].isdigit() else None,
     }
 
 

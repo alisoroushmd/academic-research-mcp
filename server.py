@@ -18,7 +18,7 @@ local caching, and systematic review management — in 25 tools.
   Systematic review tools:
   - Stateful review library with DOI/PMID/fuzzy-title deduplication
   - Snowball search (forward/backward citation harvesting via S2)
-  - Auto-logged search strategies when a review is active
+  - Search logs and candidate capture for an explicitly specified review
   - PRISMA 2020 flow diagram counts
   - Export to Zotero via DOI list (LLM bridges to Zotero MCP)
 
@@ -29,12 +29,10 @@ No API keys required for basic use. Optional env vars:
   - NCBI_API_KEY: Higher PubMed rate limits (10 req/sec vs 3 req/sec)
 """
 
-from typing import Any, Dict, List, Literal, Optional, Union
+from importlib.metadata import PackageNotFoundError, version
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 import asyncio
 import logging
-
-from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 import google_scholar_client as gs
 import orcid_client
@@ -48,6 +46,7 @@ import orchestrator
 import cache
 import pubmed_client
 import review_manager
+from tool_contract import ResearchMCP, annotate
 from formatters import (
     compact_list as _compact_list,
     compact_single as _compact_single,
@@ -65,7 +64,24 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-mcp = FastMCP("academic-research")
+mcp = ResearchMCP(
+    "academic-research",
+    instructions=(
+        "Search scholarly databases and manage systematic reviews. Start with smart_search, "
+        "then pass a DOI from the results to find_paper; never guess a DOI. Use search_papers "
+        "to query one database, including PubMed with MeSH and field tags. Use "
+        "validate_citations before citing. For a systematic review: create_review, search with "
+        "its review_id, snowball_search, update_paper_status, then prisma_counts and "
+        "export_review. A search is recorded only when review_id is passed."
+    ),
+)
+try:
+    # FastMCP 1.x has no version argument and would report the SDK's own version.
+    mcp._mcp_server.version = version("academic-research-mcp")
+except PackageNotFoundError:
+    pass  # Running from a source checkout that was never installed.
+
+ReviewStatus = Literal["new", "screened_in", "screened_out", "included"]
 
 
 # ============================================================================
@@ -73,7 +89,7 @@ mcp = FastMCP("academic-research")
 # ============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Smart Paper Search", writes=True, idempotent=False))
 async def smart_search(
     query: str,
     num_results: int = 10,
@@ -81,6 +97,7 @@ async def smart_search(
     sources: Optional[List[str]] = None,
     include_preprints: bool = True,
     brief: bool = True,
+    review_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     THE RECOMMENDED STARTING POINT for finding papers. Use this BEFORE find_paper.
@@ -107,6 +124,7 @@ async def smart_search(
                  Options: "openalex", "s2", "crossref", "arxiv", "medrxiv", "pubmed"
         include_preprints: Include arXiv/medRxiv (default: True)
         brief: Return compact results (default: True)
+        review_id: Explicit review to log the query and candidates to. Omit for discovery only.
     """
     query = _sanitize_query(query)
     num_results = _clamp(num_results, 1, 100)
@@ -120,30 +138,25 @@ async def smart_search(
             sources,
             include_preprints,
         )
-        if brief:
-            result["results"] = _compact_list(result.get("results", []), True)
-        # Auto-log to active review
-        active_rid = review_manager.get_active_review()
-        if active_rid and result.get("results"):
-            search_id = review_manager.log_search(
-                active_rid,
+        papers = result.get("results", [])
+        if review_id is not None and papers:
+            result["review_new_papers"] = await asyncio.to_thread(
+                review_manager.record_search,
+                review_id,
                 "smart_search",
                 query,
                 {"year": year, "sources_queried": result.get("sources_queried", [])},
-                raw_count=result.get("total_raw", 0),
-                new_count=0,
+                result.get("total_raw", 0),
+                papers,
             )
-            new_count = review_manager.add_papers(
-                active_rid, search_id, result["results"], "smart_search"
-            )
-            review_manager.update_search_new_count(search_id, new_count)
-            result["review_new_papers"] = new_count
+        if brief:
+            result["results"] = _compact_list(papers, True)
         return result
     except Exception as e:
         return _error_dict(f"Smart search failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Find Paper"))
 async def find_paper(identifier: str, brief: bool = False) -> Dict[str, Any]:
     """
     Resolve a KNOWN paper identifier to full metadata. Best with confirmed
@@ -183,10 +196,12 @@ async def find_paper(identifier: str, brief: bool = False) -> Dict[str, Any]:
 # ============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Search Papers in One Database", writes=True, idempotent=False))
 async def search_papers(
     query: str,
-    source: str = "openalex",
+    source: Literal[
+        "openalex", "s2", "crossref", "arxiv", "medrxiv", "google_scholar", "pubmed"
+    ] = "openalex",
     num_results: int = 10,
     year: Optional[str] = None,
     brief: bool = True,
@@ -197,9 +212,10 @@ async def search_papers(
     category: Optional[str] = None,
     type_filter: Optional[str] = None,
     author: Optional[str] = None,
-    year_range: Optional[tuple] = None,
+    year_range: Optional[Tuple[int, int]] = None,
     server: Literal["medrxiv", "biorxiv"] = "medrxiv",
     offset: int = 0,
+    review_id: Optional[str] = None,
 ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Search a specific academic database. Use this when you need control over
@@ -236,6 +252,8 @@ async def search_papers(
                 returns a dict with papers plus total_count / returned /
                 has_more; to page through a large result set, call again with
                 offset advanced by `returned` until has_more is false.
+        review_id: Explicit review to log this query page and candidates to.
+                   Omit for discovery only.
     """
     query = _sanitize_query(query)
     num_results = _clamp(num_results, 1, 200)
@@ -306,21 +324,13 @@ async def search_papers(
                 f"Options: openalex, s2, crossref, arxiv, medrxiv, google_scholar, pubmed"
             )
 
-        # Auto-log to active review
-        active_rid = review_manager.get_active_review()
-        if active_rid and results:
-            search_id = review_manager.log_search(
-                active_rid,
-                source,
-                query,
-                {"year": year, "sort_by": sort_by, "type_filter": type_filter},
-                raw_count=len(results),
-                new_count=0,
+        if review_id is not None and all("error" not in paper for paper in results):
+            filters = {"year": year, "sort_by": sort_by, "type_filter": type_filter}
+            if source == "pubmed":
+                filters.update(offset=offset, num_results=num_results)
+            await asyncio.to_thread(
+                review_manager.record_search, review_id, source, query, filters, len(results), results
             )
-            new_count = review_manager.add_papers(
-                active_rid, search_id, results, source
-            )
-            review_manager.update_search_new_count(search_id, new_count)
 
         if source == "pubmed":
             # Surface pagination metadata so clients can page instead of
@@ -343,10 +353,10 @@ async def search_papers(
 # ============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Search Authors"))
 async def search_authors(
     query: str,
-    source: str = "openalex",
+    source: Literal["openalex", "s2", "orcid", "google_scholar"] = "openalex",
     num_results: int = 5,
 ) -> List[Dict[str, Any]]:
     """
@@ -384,10 +394,10 @@ async def search_authors(
         return _error_list(f"Author search failed ({source}): {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Get Author Profile"))
 async def get_author(
     identifier: str,
-    source: Optional[str] = None,
+    source: Optional[Literal["openalex", "s2", "orcid"]] = None,
 ) -> Dict[str, Any]:
     """
     Get a detailed author/researcher profile by ID.
@@ -427,10 +437,10 @@ async def get_author(
         return _error_dict(f"Author lookup failed ({source}): {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Get Author Works"))
 async def get_author_works(
     identifier: str,
-    source: Optional[str] = None,
+    source: Optional[Literal["openalex", "s2", "orcid", "crossref", "arxiv"]] = None,
     num_results: int = 20,
     sort_by: Optional[str] = None,
     query: Optional[str] = None,
@@ -505,7 +515,7 @@ async def get_author_works(
         return _error_list(f"Author works lookup failed ({source}): {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Get Author Funding"))
 async def get_author_funding(orcid_id: str) -> List[Dict[str, Any]]:
     """
     Get funding/grants from an ORCID profile: funder, title, dates, grant number.
@@ -529,10 +539,10 @@ async def get_author_funding(orcid_id: str) -> List[Dict[str, Any]]:
 # ============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Get Citation Network"))
 async def get_paper_network(
     paper_id: str,
-    direction: str = "citations",
+    direction: Literal["citations", "references", "both"] = "citations",
     num_results: int = 20,
 ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
     """
@@ -564,14 +574,26 @@ async def get_paper_network(
                 asyncio.to_thread(s2.get_paper_references, paper_id, num_results),
                 return_exceptions=True,
             )
-            citations = results[0] if not isinstance(results[0], Exception) else []
-            references = results[1] if not isinstance(results[1], Exception) else []
-            return {
+            failed = {
+                name: str(r)
+                for name, r in zip(("citations", "references"), results)
+                if isinstance(r, Exception)
+            }
+            if len(failed) == 2:
+                raise results[0]
+            citations, references = (
+                [] if isinstance(r, Exception) else r for r in results
+            )
+            network = {
                 "citations": citations,
                 "references": references,
                 "citation_count": len(citations),
                 "reference_count": len(references),
             }
+            if failed:
+                # An empty list alone would read as "no citations".
+                network["failed_lookups"] = failed
+            return network
         else:
             return _error_list(
                 f"Invalid direction: '{direction}'. Options: citations, references, both"
@@ -580,7 +602,7 @@ async def get_paper_network(
         return _error_list(f"Paper network lookup failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Recommend Papers"))
 async def recommend_papers(
     paper_id: str, num_results: int = 10
 ) -> List[Dict[str, Any]]:
@@ -600,7 +622,7 @@ async def recommend_papers(
         return _error_list(f"Recommendations failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Batch Get Papers"))
 async def batch_get_papers(paper_ids: List[str]) -> List[Optional[Dict[str, Any]]]:
     """
     Get details for up to 500 papers in a single request. Dramatically faster
@@ -627,9 +649,9 @@ async def batch_get_papers(paper_ids: List[str]) -> List[Optional[Dict[str, Any]
 # ============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Browse Preprints"))
 async def preprints(
-    action: str = "recent",
+    action: Literal["recent", "date_range", "status"] = "recent",
     category: Optional[str] = None,
     doi: Optional[str] = None,
     start_date: Optional[str] = None,
@@ -700,7 +722,7 @@ async def preprints(
 # ============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Get Institution"))
 async def get_institution(institution_id: str) -> Dict[str, Any]:
     """
     Get institution details from OpenAlex: name, country, type, works count.
@@ -720,7 +742,7 @@ async def get_institution(institution_id: str) -> Dict[str, Any]:
 # ============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Find Open Access PDFs"))
 async def open_access(
     dois: List[str],
     verbose: bool = False,
@@ -776,18 +798,14 @@ async def open_access(
 # ============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Validate Citations"))
 async def validate_citations(
     identifiers: List[str],
 ) -> List[Dict[str, Any]]:
     """
-    Verify that DOIs and PMIDs actually exist. Use this BEFORE presenting any
-    citation to the user. Every identifier in a citation list, reference table,
-    or literature review MUST be validated through this tool.
-
-    IMPORTANT: Never present a DOI or PMID to the user without first verifying
-    it through this tool or find_paper. Fabricated identifiers are a serious
-    error.
+    Verify DOI and PMID metadata. Status is resolved, not_found in the checked
+    indexes, or unresolved due to incomplete verification. These statuses
+    establish identifier verification, not support for a scientific claim.
 
     Args:
         identifiers: List of DOIs or PMIDs to validate (max 25).
@@ -801,36 +819,46 @@ async def validate_citations(
 
     async def _validate_one(ident: str) -> Dict[str, Any]:
         ident = ident.strip()
-        entry = {"identifier": ident, "valid": False, "source": None}
+        entry = {
+            "identifier": ident, "valid": False, "source": None, "status": "unresolved"
+        }
+        id_type, clean_id = orchestrator._classify_identifier(ident)
+        if id_type not in ("doi", "medrxiv_doi", "pmid") or not clean_id:
+            entry["error"] = "A DOI or PMID is required."
+            return entry
         try:
             paper = await asyncio.to_thread(orchestrator.find_paper, ident)
             if isinstance(paper, dict) and "error" not in paper:
-                entry["valid"] = True
-                entry["source"] = paper.get("resolved_via", "unknown")
-                entry["title"] = (paper.get("title", "") or "")[:100]
-                entry["doi"] = paper.get("doi", "")
-            else:
-                entry["error"] = paper.get("error", "Not found")
-                entry["action_required"] = (
-                    "This identifier does not exist. Use smart_search "
-                    "to find the correct paper."
+                returned_id = (
+                    paper.get("pmid") if id_type == "pmid" else orchestrator._extract_doi(paper)
                 )
-        except Exception as e:
-            entry["error"] = str(e)
-            entry["action_required"] = (
-                "Validation failed. Use smart_search to find the correct DOI."
-            )
+                if str(returned_id).casefold() == clean_id.casefold():
+                    entry["valid"] = True
+                    entry["status"] = "resolved"
+                    entry["source"] = paper.get("resolved_via", "unknown")
+                    entry["title"] = (paper.get("title", "") or "")[:100]
+                    entry["doi"] = paper.get("doi", "")
+                else:
+                    entry["error"] = "Returned metadata does not confirm the requested identifier."
+            elif isinstance(paper, dict) and paper.get("lookup_status") == "not_found":
+                entry["status"] = "not_found"
+                entry["error"] = "No matching identifier was found in the checked indexes."
+            else:
+                entry["error"] = "The lookup could not verify this identifier."
+        except Exception as exc:
+            logger.warning("Citation validation failed (%s)", type(exc).__name__)
+            entry["error"] = "The lookup could not verify this identifier."
         return entry
 
     results = await asyncio.gather(*[_validate_one(ident) for ident in identifiers])
     results = list(results)
 
     valid_count = sum(1 for r in results if r["valid"])
-    invalid_count = len(results) - valid_count
+    unverified_count = len(results) - valid_count
 
-    if invalid_count > 0:
+    if unverified_count > 0:
         logger.warning(
-            f"Citation validation: {invalid_count}/{len(results)} identifiers "
+            f"Citation validation: {unverified_count}/{len(results)} identifiers "
             f"failed verification"
         )
 
@@ -842,9 +870,9 @@ async def validate_citations(
 # ============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Manage Response Cache", destructive=True, local=True))
 async def cache_manage(
-    action: str = "stats",
+    action: Literal["stats", "clear"] = "stats",
     category: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
@@ -873,11 +901,11 @@ async def cache_manage(
 # ============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Create Review", writes=True, idempotent=False, local=True))
 async def create_review(name: str, query_description: str = "") -> Dict[str, Any]:
     """
     Create a new systematic review. This is the first step in a PRISMA-compliant
-    review workflow. After creating, use set_active_review to enable auto-logging.
+    review workflow. Pass its returned review_id explicitly to searches to record them.
 
     Args:
         name: Short name for the review (e.g., "GIM risk stratification SR")
@@ -892,7 +920,7 @@ async def create_review(name: str, query_description: str = "") -> Dict[str, Any
         return _error_dict(f"Create review failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("List or Get Reviews", local=True))
 async def reviews(review_id: Optional[str] = None) -> Any:
     """
     List all reviews (no args) or get full details for a specific review.
@@ -910,7 +938,7 @@ async def reviews(review_id: Optional[str] = None) -> Any:
         return _error_dict(f"Reviews failed: {str(e)}")
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
+@mcp.tool(annotations=annotate("Delete Review", destructive=True, local=True))
 async def delete_review(review_id: str) -> Dict[str, Any]:
     """
     Delete a review and all its associated papers and searches.
@@ -926,14 +954,11 @@ async def delete_review(review_id: str) -> Dict[str, Any]:
         return _error_dict(f"Delete review failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Set Active Review", writes=True, local=True))
 async def set_active_review(review_id: Optional[str] = None) -> Dict[str, Any]:
     """
-    Set the active review for auto-logging. When active, all searches
-    (smart_search, search_papers) automatically log results and deduplicate
-    against this review's paper library.
-
-    Pass null/None to deactivate.
+    Set or clear the legacy active-review selection. Searches use only the
+    review_id passed to that search when recording results.
 
     Args:
         review_id: Review UUID to activate, or null to deactivate
@@ -942,11 +967,11 @@ async def set_active_review(review_id: Optional[str] = None) -> Dict[str, Any]:
     return review_manager.set_active_review(review_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Update Screening Status", writes=True, local=True))
 async def update_paper_status(
     review_id: str,
     paper_ids: List[str],
-    status: str,
+    status: ReviewStatus,
 ) -> Dict[str, Any]:
     """
     Batch update screening status for papers in a review.
@@ -971,10 +996,10 @@ async def update_paper_status(
         return _error_dict(f"Update paper status failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Get Review Papers", local=True))
 async def get_review_papers(
     review_id: str,
-    status_filter: Optional[str] = None,
+    status_filter: Optional[ReviewStatus] = None,
     search_id: Optional[str] = None,
     offset: int = 0,
     limit: int = 50,
@@ -1003,7 +1028,7 @@ async def get_review_papers(
         return _error_list(f"Get review papers failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Add Papers to Review", writes=True, idempotent=False))
 async def add_papers_to_review(
     review_id: str,
     identifiers: List[str],
@@ -1069,11 +1094,11 @@ async def add_papers_to_review(
         return _error_dict(f"Add papers to review failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Snowball Search", writes=True, idempotent=False))
 async def snowball_search(
     review_id: str,
     seed_paper_ids: List[str],
-    direction: str = "both",
+    direction: Literal["forward", "backward", "both"] = "both",
 ) -> Dict[str, Any]:
     """
     Harvest citations and/or references from seed papers, deduplicate against
@@ -1136,11 +1161,11 @@ async def snowball_search(
         return _error_dict(f"Snowball search failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("Export Review", local=True))
 async def export_review(
     review_id: str,
-    status_filter: str = "all",
-    format: str = "dois",
+    status_filter: Union[Literal["all"], ReviewStatus] = "all",
+    format: Literal["dois", "full"] = "dois",
 ) -> Dict[str, Any]:
     """
     Export papers from a review for Zotero import or other tools.
@@ -1165,7 +1190,7 @@ async def export_review(
         return _error_dict(f"Export review failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=annotate("PRISMA Counts", local=True))
 async def prisma_counts(review_id: str) -> Dict[str, Any]:
     """
     Get PRISMA 2020 flow diagram counts for a review.
@@ -1197,17 +1222,6 @@ def main():
     from _orphan_watchdog import install as _install_watchdog
 
     _install_watchdog()
-
-    # The active review persists in SQLite across restarts, so a review
-    # activated weeks ago silently keeps auto-logging every search.
-    stale = review_manager.get_active_review_info()
-    if stale:
-        logger.warning(
-            f"Active review '{stale['name']}' ({stale['id']}) is still set "
-            f"from a previous session (last updated {stale['age_days']:.0f} "
-            f"days ago). All searches will auto-log to it. "
-            f"Call set_active_review(null) to deactivate."
-        )
 
     # Clean up expired cache entries on startup
     cache.cleanup()

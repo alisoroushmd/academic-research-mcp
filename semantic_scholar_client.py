@@ -12,6 +12,8 @@ Set the environment variable S2_API_KEY to use an API key.
 import logging
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
+import requests
+
 import http_client
 import cache
 
@@ -52,12 +54,24 @@ def _key_was_rejected(resp, headers: Dict[str, str]) -> bool:
     return True
 
 
+def _raise_for_status(resp) -> None:
+    """Raise on HTTP errors, naming a rejected key as the cause of a 429."""
+    if resp.status_code == 429 and _key_rejected:
+        raise requests.HTTPError(
+            "HTTP 429 from Semantic Scholar: S2_API_KEY was rejected (HTTP 403), "
+            "and the keyless public pool is rate-limited. Replace S2_API_KEY "
+            "and restart the server.",
+            response=resp,
+        )
+    http_client.raise_for_status_sanitized(resp)
+
+
 def _get(url: str, **kwargs):
     headers = _headers()
     resp = http_client.get(url, headers=headers, **kwargs)
     if _key_was_rejected(resp, headers):
         resp = http_client.get(url, headers=_headers(), **kwargs)
-    http_client.raise_for_status_sanitized(resp)
+    _raise_for_status(resp)
     return resp
 
 
@@ -66,7 +80,7 @@ def _post(url: str, **kwargs):
     resp = http_client.post(url, headers=headers, **kwargs)
     if _key_was_rejected(resp, headers):
         resp = http_client.post(url, headers=_headers(), **kwargs)
-    http_client.raise_for_status_sanitized(resp)
+    _raise_for_status(resp)
     return resp
 
 
@@ -75,7 +89,7 @@ async def _async_get(url: str, **kwargs):
     resp = await http_client.async_get(url, headers=headers, **kwargs)
     if _key_was_rejected(resp, headers):
         resp = await http_client.async_get(url, headers=_headers(), **kwargs)
-    http_client.raise_for_status_sanitized(resp)
+    _raise_for_status(resp)
     return resp
 
 

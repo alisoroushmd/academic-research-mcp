@@ -259,100 +259,102 @@ def add_papers(
 ) -> int:
     _ensure_tables()
     conn = _db.get_db()
-    now = time.time()
-
     with _lock:
-        # Load identifier state once per batch. Unresolved titles are fetched
-        # in one query and are the only rows eligible for fuzzy comparison.
-        identifier_rows = conn.execute(
-            "SELECT doi, pmid FROM review_papers WHERE review_id = ?",
-            (review_id,),
-        ).fetchall()
-        existing_dois = {doi.lower() for doi, _ in identifier_rows if doi}
-        existing_pmids = {pmid for _, pmid in identifier_rows if pmid}
-        unresolved_rows = conn.execute(
-            "SELECT normalized_title, title FROM review_papers "
-            "WHERE review_id = ? "
-            "AND COALESCE(doi, '') = '' AND COALESCE(pmid, '') = ''",
-            (review_id,),
-        ).fetchall()
-        unresolved_normalized = {
-            normalized for normalized, _ in unresolved_rows if normalized
-        }
-        unresolved_titles = [title for _, title in unresolved_rows if title]
-
-        insert_rows = []
-        for paper in papers:
-            doi = _extract_doi(paper)
-            pmid = _extract_pmid(paper)
-            title = paper.get("title", "") or ""
-            normalized_title = normalize_title(title)
-
-            if doi:
-                if doi.lower() in existing_dois:
-                    continue
-            elif pmid:
-                if pmid in existing_pmids:
-                    continue
-            elif normalized_title:
-                if normalized_title in unresolved_normalized:
-                    continue
-                if any(
-                    title_similarity(title, existing_title) >= 0.85
-                    for existing_title in unresolved_titles
-                ):
-                    continue
-
-            paper_id = str(uuid.uuid4())
-            authors = json.dumps(paper.get("authors", []))
-            year = paper.get("year")
-            metadata = json.dumps(paper)
-
-            insert_rows.append(
-                (
-                    paper_id,
-                    review_id,
-                    doi,
-                    pmid,
-                    title,
-                    normalized_title,
-                    authors,
-                    year,
-                    source,
-                    search_id,
-                    now,
-                    metadata,
-                )
-            )
-
-            # Include accepted rows in batch-local state so duplicates within
-            # this same call are skipped before executemany.
-            if doi:
-                existing_dois.add(doi.lower())
-            elif pmid:
-                existing_pmids.add(pmid)
-            elif normalized_title:
-                unresolved_normalized.add(normalized_title)
-                unresolved_titles.append(title)
-
         try:
-            changes_before = conn.total_changes
-            if insert_rows:
-                conn.executemany(
-                    """INSERT OR IGNORE INTO review_papers
-                       (id, review_id, doi, pmid, title, normalized_title,
-                        authors, year, source, search_id, added_at, status, metadata)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)""",
-                    insert_rows,
-                )
-            new_count = conn.total_changes - changes_before
-            conn.execute(
-                "UPDATE reviews SET updated_at = ? WHERE id = ?", (now, review_id)
-            )
+            new_count = _insert_papers(conn, review_id, search_id, papers, source, time.time())
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+    return new_count
+
+
+def _insert_papers(conn, review_id, search_id, papers, source, now):
+    """Insert papers within the caller's locked transaction."""
+    # Load identifier state once per batch. Unresolved titles are fetched
+    # in one query and are the only rows eligible for fuzzy comparison.
+    identifier_rows = conn.execute(
+        "SELECT doi, pmid FROM review_papers WHERE review_id = ?",
+        (review_id,),
+    ).fetchall()
+    existing_dois = {doi.lower() for doi, _ in identifier_rows if doi}
+    existing_pmids = {pmid for _, pmid in identifier_rows if pmid}
+    unresolved_rows = conn.execute(
+        "SELECT normalized_title, title FROM review_papers "
+        "WHERE review_id = ? "
+        "AND COALESCE(doi, '') = '' AND COALESCE(pmid, '') = ''",
+        (review_id,),
+    ).fetchall()
+    unresolved_normalized = {
+        normalized for normalized, _ in unresolved_rows if normalized
+    }
+    unresolved_titles = [title for _, title in unresolved_rows if title]
+
+    insert_rows = []
+    for paper in papers:
+        doi = _extract_doi(paper)
+        pmid = _extract_pmid(paper)
+        title = paper.get("title", "") or ""
+        normalized_title = normalize_title(title)
+
+        if doi:
+            if doi.lower() in existing_dois:
+                continue
+        elif pmid:
+            if pmid in existing_pmids:
+                continue
+        elif normalized_title:
+            if normalized_title in unresolved_normalized:
+                continue
+            if any(
+                title_similarity(title, existing_title) >= 0.85
+                for existing_title in unresolved_titles
+            ):
+                continue
+
+        paper_id = str(uuid.uuid4())
+        authors = json.dumps(paper.get("authors", []))
+        year = paper.get("year")
+        metadata = json.dumps(paper)
+
+        insert_rows.append(
+            (
+                paper_id,
+                review_id,
+                doi,
+                pmid,
+                title,
+                normalized_title,
+                authors,
+                year,
+                source,
+                search_id,
+                now,
+                metadata,
+            )
+        )
+
+        # Include accepted rows in batch-local state so duplicates within
+        # this same call are skipped before executemany.
+        if doi:
+            existing_dois.add(doi.lower())
+        elif pmid:
+            existing_pmids.add(pmid)
+        elif normalized_title:
+            unresolved_normalized.add(normalized_title)
+            unresolved_titles.append(title)
+
+    changes_before = conn.total_changes
+    if insert_rows:
+        conn.executemany(
+            """INSERT OR IGNORE INTO review_papers
+               (id, review_id, doi, pmid, title, normalized_title,
+                authors, year, source, search_id, added_at, status, metadata)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)""",
+            insert_rows,
+        )
+    new_count = conn.total_changes - changes_before
+    conn.execute("UPDATE reviews SET updated_at = ? WHERE id = ?", (now, review_id))
     return new_count
 
 
@@ -424,26 +426,41 @@ def log_search(
     new_count: int,
 ) -> str:
     _ensure_tables()
-    search_id = str(uuid.uuid4())
     conn = _db.get_db()
-    with _lock:
-        conn.execute(
-            """INSERT INTO review_searches
-               (id, review_id, source, query, filters, executed_at, result_count_raw, result_count_new)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                search_id,
-                review_id,
-                source,
-                query,
-                json.dumps(filters),
-                time.time(),
-                raw_count,
-                new_count,
-            ),
-        )
-        conn.commit()
+    with _lock, conn:
+        return _insert_search(conn, review_id, source, query, filters, raw_count, new_count)
+
+
+def _insert_search(conn, review_id, source, query, filters, raw_count, new_count):
+    search_id = str(uuid.uuid4())
+    conn.execute(
+        """INSERT INTO review_searches
+           (id, review_id, source, query, filters, executed_at, result_count_raw, result_count_new)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (search_id, review_id, source, query, json.dumps(filters), time.time(), raw_count, new_count),
+    )
     return search_id
+
+
+def record_search(
+    review_id: str,
+    source: str,
+    query: str,
+    filters: Dict[str, Any],
+    raw_count: int,
+    papers: List[Dict[str, Any]],
+) -> int:
+    """Record an explicitly targeted search and its candidate additions atomically."""
+    _ensure_tables()
+    conn = _db.get_db()
+    with _lock, conn:
+        search_id = _insert_search(conn, review_id, source, query, filters, raw_count, 0)
+        new_count = _insert_papers(conn, review_id, search_id, papers, source, time.time())
+        conn.execute(
+            "UPDATE review_searches SET result_count_new = ? WHERE id = ?",
+            (new_count, search_id),
+        )
+    return new_count
 
 
 def update_paper_status(review_id: str, paper_ids: List[str], status: str) -> int:
@@ -514,7 +531,7 @@ def set_active_review(review_id: Optional[str]) -> Dict[str, Any]:
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('active_review_id', NULL)"
             )
             conn.commit()
-        return {"active_review_id": None, "message": "Auto-logging deactivated"}
+        return {"active_review_id": None, "message": "Active review selection cleared"}
 
     with _lock:
         row = conn.execute(
@@ -530,7 +547,7 @@ def set_active_review(review_id: Optional[str]) -> Dict[str, Any]:
         conn.commit()
     return {
         "active_review_id": review_id,
-        "message": f"Auto-logging activated for review {review_id}",
+        "message": f"Active review selection set for {review_id}",
     }
 
 
@@ -553,9 +570,8 @@ def get_active_review_info() -> Optional[Dict[str, Any]]:
     """
     Return id/name/age for the persisted active review, or None.
 
-    The active review is sticky across server restarts, so startup uses this
-    to warn when a review from a past session would silently keep
-    auto-logging every new search.
+    Retained for callers inspecting the legacy review selection. Search logging
+    uses the review ID supplied with each request.
     """
     review_id = get_active_review()
     if not review_id:

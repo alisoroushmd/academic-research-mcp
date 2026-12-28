@@ -109,3 +109,93 @@ def test_snowball_search_reports_actual_insert_count_after_race():
     assert log_search.call_args.kwargs["new_count"] == 0
     add_papers.assert_called_once_with("review-id", "search-id", candidates, "snowball")
     update_count.assert_called_once_with("search-id", 1)
+
+
+def test_discovery_and_explicit_review_search_are_isolated(tmp_db_dir, monkeypatch):
+    import review_manager
+    from review_manager import create_review, get_review, set_active_review
+
+    monkeypatch.setattr(review_manager, "_tables_initialized", False)
+    active_id = create_review("Other review")["id"]
+    target_id = create_review("Target review")["id"]
+    set_active_review(active_id)
+    paper = {"title": "Test fixture title", "pmid": "12345678", "abstract": "Fixture"}
+    page = {**_EMPTY_PAGE, "papers": [paper], "returned": 1, "offset": 25}
+
+    with (
+        patch(
+            "orchestrator.smart_search",
+            side_effect=lambda *_: {"results": [paper], "total_raw": 1},
+        ),
+        patch("pubmed_client.search_pubmed", return_value=page),
+    ):
+        asyncio.run(server.smart_search("ordinary discovery"))
+        asyncio.run(server.search_papers("ordinary discovery", source="pubmed"))
+        assert get_review(active_id)["searches"] == []
+        assert get_review(target_id)["searches"] == []
+
+        asyncio.run(server.smart_search("supplementary", review_id=target_id))
+        asyncio.run(
+            server.search_papers("explicit", source="pubmed", offset=25, review_id=target_id)
+        )
+
+    assert get_review(active_id)["searches"] == []
+    target = get_review(target_id)
+    assert target["paper_counts"]["total"] == 1
+    assert [row["result_count_new"] for row in target["searches"]] == [1, 0]
+    assert target["searches"][1]["filters"]["offset"] == 25
+
+
+def test_explicit_search_rolls_back_if_candidate_insertion_fails(tmp_db_dir, monkeypatch):
+    import review_manager
+    from review_manager import create_review, get_review
+
+    monkeypatch.setattr(review_manager, "_tables_initialized", False)
+    review_id = create_review("Synthetic review")["id"]
+    page = {**_EMPTY_PAGE, "papers": [{"title": "Fixture paper"}]}
+
+    with (
+        patch("pubmed_client.search_pubmed", return_value=page),
+        patch("review_manager._insert_papers", side_effect=ValueError("fixture failure")),
+    ):
+        result = asyncio.run(
+            server.search_papers("failing", source="pubmed", review_id=review_id)
+        )
+
+    assert "fixture failure" in result[0]["error"]
+    assert get_review(review_id)["searches"] == []
+
+
+def test_citation_validation_distinguishes_match_miss_and_timeout(tmp_db_dir):
+    from unittest.mock import Mock
+
+    import requests
+
+    not_found = requests.HTTPError(response=Mock(status_code=404))
+
+    def openalex_lookup(key):
+        if key == "doi:10.1000/resolved":
+            raise requests.Timeout()
+        if key == "doi:10.1000/unresolved":
+            raise requests.Timeout()
+        raise not_found
+
+    def crossref_lookup(key):
+        if key == "10.1000/resolved":
+            return {"doi": key, "title": "Synthetic resolved title"}
+        raise not_found
+
+    with (
+        patch("openalex_client.get_work", side_effect=openalex_lookup),
+        patch("crossref_client.get_work_by_doi", side_effect=crossref_lookup),
+        patch("semantic_scholar_client.get_paper_details", side_effect=not_found),
+    ):
+        results = asyncio.run(
+            server.validate_citations(
+                ["10.1000/resolved", "10.1000/missing", "10.1000/unresolved"]
+            )
+        )
+
+    assert [row["status"] for row in results] == ["resolved", "not_found", "unresolved"]
+    assert results[0]["source"] == "crossref"
+    assert all("does not exist" not in row.get("error", "") for row in results)

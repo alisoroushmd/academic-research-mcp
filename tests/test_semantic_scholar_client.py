@@ -149,3 +149,26 @@ def test_keyless_403_is_still_raised(monkeypatch, tmp_db_dir):
     with pytest.raises(s2.http_client.requests.HTTPError, match="HTTP 403"):
         s2.get_paper_details("PMID:1")
     assert len(calls) == 1
+
+
+def test_keyless_429_after_rejected_key_names_the_key(
+    monkeypatch, rejected_key_env, tmp_db_dir
+):
+    def fake_get(url, headers, **kwargs):
+        return _StatusResponse(403 if "x-api-key" in headers else 429)
+
+    monkeypatch.setattr(s2.http_client, "get", fake_get)
+
+    with pytest.raises(s2.requests.HTTPError, match="S2_API_KEY was rejected"):
+        s2.get_paper_details("PMID:1")
+
+
+def test_429_with_working_key_keeps_plain_status(monkeypatch, tmp_db_dir):
+    monkeypatch.setenv("S2_API_KEY", "good-key")
+    monkeypatch.setattr(s2, "_key_rejected", False)
+    monkeypatch.setattr(
+        s2.http_client, "get", lambda url, headers, **kw: _StatusResponse(429)
+    )
+
+    with pytest.raises(s2.requests.HTTPError, match=r"^HTTP 429 error for "):
+        s2.get_paper_details("PMID:1")

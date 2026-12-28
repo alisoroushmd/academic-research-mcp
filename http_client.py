@@ -70,6 +70,9 @@ def get_session() -> requests.Session:
             status_forcelist=[429, 500, 502, 503, 504],
             allowed_methods=["GET", "POST"],
             respect_retry_after_header=True,
+            # Return the last 429/5xx response instead of raising RetryError,
+            # so raise_for_status_sanitized reports the real status code.
+            raise_on_status=False,
         )
 
         adapter = HTTPAdapter(
