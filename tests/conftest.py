@@ -9,6 +9,16 @@ import pytest
 # Ensure the project root is on the path so imports work from any cwd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import s2_pacing  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_semantic_scholar_pacing(tmp_path, monkeypatch):
+    """Keep tests off the real slot file, and stop them waiting for a slot."""
+    monkeypatch.setattr(s2_pacing, "SLOT_FILE", tmp_path / "next-request")
+    monkeypatch.setattr(s2_pacing, "INTERVAL", 0.0)
+    monkeypatch.setattr(s2_pacing, "_next_free", 0.0)
+
 
 # ---------------------------------------------------------------------------
 # Sample paper data (reused across test modules)

@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Semantic Scholar requests stay within one per second.** The limit counts every endpoint, but only snowball harvesting was paced, and the first retry after an HTTP 429 went out at once. Every request and retry now waits for a slot shared with other copies of this server and with zotero-mcp. `S2_API_KEY_MIN_INTERVAL_SECONDS` can still slow harvesting but no longer speeds it up. (`s2_pacing.py`, `http_client.py`, `tests/test_s2_pacing.py`)
+
 - **A rejected `S2_API_KEY` no longer breaks every Semantic Scholar tool.** A revoked or expired key makes S2 answer HTTP 403 on all endpoints, so `batch_get_papers`, `get_paper_network`, S2 author search, and snowballing all failed while keyless requests would have succeeded. The first 403 on a keyed request now logs a warning, retries without the key, and stops sending it for the rest of the process; a 403 on a keyless request is still raised. (`semantic_scholar_client.py`, `tests/test_semantic_scholar_client.py`)
 
 - **`get_paper_network` no longer hides a failed lookup.** With `direction="both"`, a failed half came back as an empty list, which read as "no citations". It is now named in `failed_lookups`, and the call fails if both halves fail. (`server.py`)

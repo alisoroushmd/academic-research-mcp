@@ -2,9 +2,10 @@
 Semantic Scholar Academic Graph API client.
 
 Uses the free public API (https://api.semanticscholar.org/graph/v1/).
-No API key required for basic use (100 requests/5 minutes).
+No API key required; keyless requests share one public pool.
 Optional API key available from https://www.semanticscholar.org/product/api
-for higher rate limits (1 request/second with key).
+gives its own quota: 1 request/second, counted across all endpoints. Every
+request to S2 is paced to that in http_client (see s2_pacing).
 
 Set the environment variable S2_API_KEY to use an API key.
 """

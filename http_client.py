@@ -14,6 +14,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+import s2_pacing
+
 # --------------------------------------------------------------------------
 # Sync client (requests) — used by cache decorator, scholarly, etc.
 # --------------------------------------------------------------------------
@@ -56,6 +58,27 @@ def raise_for_status_sanitized(resp) -> None:
         )
 
 
+class _S2Retry(Retry):
+    """Retry policy whose repeat attempts also wait for a rate-limit slot."""
+
+    def sleep(self, response=None) -> None:
+        super().sleep(response)  # urllib3 does not wait before the first retry
+        s2_pacing.pace()
+
+
+class _S2Adapter(HTTPAdapter):
+    """Adapter that sends every Semantic Scholar request in its own slot."""
+
+    def send(self, request, *args, **kwargs):
+        s2_pacing.pace()
+        return super().send(request, *args, **kwargs)
+
+
+async def _pace_s2(request: httpx.Request) -> None:
+    if request.url.host == s2_pacing.HOST:
+        await s2_pacing.async_pace()
+
+
 def get_session() -> requests.Session:
     """
     Get or create a shared requests.Session with retry logic and connection pooling.
@@ -64,7 +87,7 @@ def get_session() -> requests.Session:
     if _session is None:
         _session = requests.Session()
 
-        retry_strategy = Retry(
+        retry_options = dict(
             total=3,
             backoff_factor=1,
             status_forcelist=[429, 500, 502, 503, 504],
@@ -76,11 +99,15 @@ def get_session() -> requests.Session:
         )
 
         adapter = HTTPAdapter(
-            max_retries=retry_strategy,
+            max_retries=Retry(**retry_options),
             pool_connections=10,
             pool_maxsize=20,
         )
         _session.mount("https://", adapter)
+        _session.mount(
+            f"https://{s2_pacing.HOST}/",
+            _S2Adapter(max_retries=_S2Retry(**retry_options)),
+        )
         _session.headers.update({"User-Agent": _USER_AGENT})
 
     return _session
@@ -162,6 +189,7 @@ def get_async_client() -> httpx.AsyncClient:
             timeout=httpx.Timeout(DEFAULT_TIMEOUT, connect=10.0),
             follow_redirects=True,
             headers={"User-Agent": _USER_AGENT},
+            event_hooks={"request": [_pace_s2]},
         )
     return _async_client
 

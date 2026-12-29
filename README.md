@@ -161,7 +161,7 @@ When you need to process papers faster than individual APIs allow:
 5. **Cache hit** -- Repeated lookups (landmark papers, your own work) are instant
 6. **Google Scholar last** -- Most aggressive rate limiting, use sparingly
 
-Snowball harvesting uses a process-shared Semantic Scholar limiter across concurrent harvest calls and both citation endpoints. With `S2_API_KEY` configured, at most 10 requests may be in flight, while request starts default to one-second spacing to match Semantic Scholar's standard keyed quota across endpoints; if Semantic Scholar grants that key a different quota, set `S2_API_KEY_MIN_INTERVAL_SECONDS` to the corresponding minimum interval. Without a key, requests are globally serialized with one-second spacing. See the [official API tutorial](https://www.semanticscholar.org/product/api/tutorial) for current quota guidance.
+Semantic Scholar allows one request per second per key, counted across all endpoints. Every request, including retries, waits for a slot in `~/.cache/semantic-scholar/next-request`, which other running copies of this server and [zotero-mcp](https://github.com/alisoroushmd/zotero-mcp) also use, so together they stay within the limit. Snowball harvesting keeps at most 10 requests in flight with a key and one without; set `S2_API_KEY_MIN_INTERVAL_SECONDS` above 1.1 to slow it further. See the [official API tutorial](https://www.semanticscholar.org/product/api/tutorial) for current quota guidance.
 
 ## Local Cache
 
